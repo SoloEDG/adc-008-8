@@ -3,19 +3,23 @@
 #include <CommonCrypto/CommonDigest.h>
 #include "kernels.hpp"
 #include "metal_core.hpp"
+#include "topk.hpp"
 #include <array>
+#include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <thread>
 #include <sys/resource.h>
 
 using Clock=std::chrono::steady_clock;
-struct Request {std::string id;std::vector<float> x;Clock::time_point accepted;};
+struct Request {std::string id;std::vector<float> x;Clock::time_point accepted;bool topk=false;long long k=0;};
 static float replayValue(size_t id,size_t k){return float(int((id*17+k*13)%101)-50)/50.f;}
 static double millis(Clock::duration d){return std::chrono::duration<double,std::milli>(d).count();}
 static double percentile(std::vector<double> v,double q){if(v.empty())return 0;std::sort(v.begin(),v.end());return v[size_t(q*(v.size()-1))];}
@@ -24,11 +28,13 @@ static std::string hexDigest(const unsigned char* digest){std::ostringstream out
 static std::string sha256(const std::string& data){unsigned char digest[CC_SHA256_DIGEST_LENGTH];CC_SHA256(data.data(),CC_LONG(data.size()),digest);return hexDigest(digest);}
 
 int main(int argc,char**argv){@autoreleasepool{try{
- std::string mode="stdin",trace="";size_t maxBatch=16,maxQueued=256;bool summaryOnly=false,verify=false;
+ std::string mode="stdin",trace="";size_t maxBatch=16,maxQueued=256;bool summaryOnly=false,verify=false;std::optional<long long> defaultTopK;
  for(int i=1;i<argc;++i){std::string key=argv[i];if(key=="--summary-only"){summaryOnly=true;continue;}if(key=="--verify"){verify=true;continue;}
   if(i+1>=argc)throw std::runtime_error("option needs value: "+key);std::string value=argv[++i];
   if(key=="--mode")mode=value;else if(key=="--trace")trace=value;
   else if(key=="--batch")maxBatch=std::stoul(value);else if(key=="--queue")maxQueued=std::stoul(value);
+  else if(key=="--top-k"){long long k=0;size_t used=0;try{k=std::stoll(value,&used);}catch(const std::exception&){throw std::runtime_error("invalid --top-k (allowed 0..32): "+value);}
+   if(used!=value.size()||k<0||k>(long long)adc008::topk::kCategoryCount)throw std::runtime_error("invalid --top-k (allowed 0..32): "+value);defaultTopK=k;}
   else throw std::runtime_error("unknown option: "+key);
  }
  if((mode!="stdin"&&mode!="replay")||(mode=="replay"&&trace!="burst"&&trace!="sparse")||maxBatch<1||maxBatch>32||maxQueued<1||maxQueued>100000)throw std::runtime_error("invalid service configuration");
@@ -42,20 +48,30 @@ int main(int argc,char**argv){@autoreleasepool{try{
  const std::string modelDigest=sha256(modelBytes);
  const size_t ownedMetal=(size_t)a.allocatedSize+(size_t)b.allocatedSize+(size_t)bias.allocatedSize+(size_t)y.allocatedSize;
  size_t sampledDevicePeak=ctx.device.currentAllocatedSize,queuePeak=0;std::mutex queueMutex,outputMutex;std::condition_variable cv;
- std::deque<Request> queue;std::set<std::string> seen;bool done=false;size_t accepted=0,rejected=0,completed=0,failed=0,batches=0;double maxError=0;
+ std::deque<Request> queue;std::set<std::string> seen;bool done=false;size_t accepted=0,completed=0,failed=0,batches=0;double maxError=0;
+ // rejected is bumped from both the admission thread (reject lambda) and the
+ // worker (per-request non-finite-score rejection), so keep it atomic.
+ std::atomic<size_t> rejected{0};
+ size_t topkRequests=0,topkReturnedCandidates=0;
  std::vector<double> latency,waits,gpuSamples;std::vector<size_t> batchSizes;
  CC_SHA256_CTX inputHash;CC_SHA256_Init(&inputHash);std::string tracePrefix=mode+":"+trace+":v1\n";CC_SHA256_Update(&inputHash,tracePrefix.data(),CC_LONG(tracePrefix.size()));
  auto emit=[&](const std::string& line){std::lock_guard<std::mutex> lock(outputMutex);std::cout<<line<<'\n'<<std::flush;};
  auto reject=[&](const std::string&id,const std::string&reason){++rejected;emit("{\"type\":\"reject\",\"id\":\""+id+"\",\"reason\":\""+reason+"\"}");};
- auto submit=[&](std::string id,std::vector<float> x){
+ auto submit=[&](std::string id,std::vector<float> x,std::optional<long long> requestTopK){
   if(!validId(id)){reject("", "invalid_id");return;}
   if(x.size()!=64){reject(id,"invalid_vector_length");return;}
   for(float v:x)if(!std::isfinite(v)){reject(id,"nonfinite_vector");return;}
+  bool useTopK=false;long long topK=0;
+  if(requestTopK){
+   auto range=adc008::topk::checkRequestedK(*requestTopK);
+   if(range!=adc008::topk::TopKRange::Ok){reject(id,adc008::topk::rejectReason(range));return;}
+   useTopK=true;topK=*requestTopK;
+  }else if(defaultTopK){useTopK=true;topK=*defaultTopK;}
   if(seen.count(id)){reject(id,"duplicate_id");return;}
   std::lock_guard<std::mutex> lock(queueMutex);
   if(queue.size()>=maxQueued){reject(id,"queue_full");return;}
   CC_SHA256_Update(&inputHash,id.data(),CC_LONG(id.size()));const char separator='\0';CC_SHA256_Update(&inputHash,&separator,1);CC_SHA256_Update(&inputHash,x.data(),CC_LONG(x.size()*sizeof(float)));
-  seen.insert(id);queue.push_back({std::move(id),std::move(x),Clock::now()});++accepted;queuePeak=std::max(queuePeak,queue.size());cv.notify_one();
+  seen.insert(id);queue.push_back({std::move(id),std::move(x),Clock::now(),useTopK,topK});++accepted;queuePeak=std::max(queuePeak,queue.size());cv.notify_one();
  };
  std::thread worker([&](){@autoreleasepool{
   bool deviceFailed=false;
@@ -89,9 +105,22 @@ int main(int argc,char**argv){@autoreleasepool{try{
      for(double error:errors)if(error>1e-4)throw std::runtime_error("numeric_mismatch");
     }
     for(size_t r=0;r<group.size();++r){
-     latency.push_back(millis(end-group[r].accepted));++completed;
-     if(!summaryOnly){std::ostringstream line;line<<std::setprecision(9)<<"{\"type\":\"result\",\"id\":\""<<group[r].id<<"\",\"status\":\"completed\",\"latencyMs\":"<<latency.back()<<",\"queueWaitMs\":"<<millis(start-group[r].accepted)<<",\"output\":[";
-      for(size_t n=0;n<32;++n){if(n)line<<',';line<<outputs[r][n];}line<<"]}";emit(line.str());}
+     const Request& req=group[r];
+     const double lat=millis(end-req.accepted);
+     if(req.topk){
+      adc008::topk::Selection selection=adc008::topk::selectTopK(outputs[r].data(),adc008::topk::kCategoryCount,req.k);
+      if(selection.nonFiniteScores){++rejected;emit("{\"type\":\"reject\",\"id\":\""+req.id+"\",\"reason\":\"nonfinite_score\"}");continue;}
+      ++topkRequests;topkReturnedCandidates+=selection.returned;
+      latency.push_back(lat);++completed;
+      // Lean top-K envelope: identity, echoed request count, actual count and
+      // the ordered candidates only. Timing stays in the report samples and is
+      // measurable client-side; no full "output" array is ever serialized.
+      if(!summaryOnly){std::ostringstream line;line<<std::setprecision(9)<<"{\"type\":\"result\",\"id\":\""<<req.id<<"\",\"status\":\"completed\",\"topK\":"<<req.k<<",\"returned\":"<<selection.returned<<",\"candidates\":"<<adc008::topk::candidatesJson(selection.candidates)<<"}";emit(line.str());}
+     }else{
+      latency.push_back(lat);++completed;
+      if(!summaryOnly){std::ostringstream line;line<<std::setprecision(9)<<"{\"type\":\"result\",\"id\":\""<<req.id<<"\",\"status\":\"completed\",\"latencyMs\":"<<lat<<",\"queueWaitMs\":"<<millis(start-req.accepted)<<",\"output\":[";
+       for(size_t n=0;n<adc008::topk::kCategoryCount;++n){if(n)line<<',';line<<outputs[r][n];}line<<"]}";emit(line.str());}
+     }
     }
    }catch(const std::exception& e){deviceFailed=true;for(auto& req:group){emit("{\"type\":\"failure\",\"id\":\""+req.id+"\",\"reason\":\""+e.what()+"\"}");++failed;}}
   }
@@ -100,23 +129,48 @@ int main(int argc,char**argv){@autoreleasepool{try{
  if(mode=="replay"){
   size_t count=trace=="burst"?128:20;double step=trace=="burst"?.025:1.0;auto origin=Clock::now();
   for(size_t i=0;i<count;++i){std::this_thread::sleep_until(origin+std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double,std::milli>(i*step)));
-   std::vector<float> x(64);for(size_t k=0;k<64;++k)x[k]=replayValue(i,k);submit("r"+std::to_string(i),std::move(x));}
+   std::vector<float> x(64);for(size_t k=0;k<64;++k)x[k]=replayValue(i,k);submit("r"+std::to_string(i),std::move(x),std::nullopt);}
  }else{
   std::string line;while(std::getline(std::cin,line)){@autoreleasepool{
    NSData* data=[[NSString stringWithUTF8String:line.c_str()] dataUsingEncoding:NSUTF8StringEncoding];
    NSError* err=nil;id obj=data?[NSJSONSerialization JSONObjectWithData:data options:0 error:&err]:nil;
-   if(![obj isKindOfClass:[NSDictionary class]]){reject("","invalid_json");continue;}
+   if(![obj isKindOfClass:[NSDictionary class]]){
+    // Foundation rejects non-strict tokens such as Python's NaN/Infinity;
+    // recover the id and classify the line so the rejection stays attributable.
+    std::string recoveredId=adc008::topk::extractIdFromJsonLine(line);
+    if(!validId(recoveredId))recoveredId.clear();
+    if(adc008::topk::lineContainsNonFiniteToken(line))reject(recoveredId,"nonfinite_vector");
+    else reject("","invalid_json");
+    continue;
+   }
    id rawId=[obj objectForKey:@"id"],rawVector=[obj objectForKey:@"vector"];
    if(![rawId isKindOfClass:[NSString class]]||![rawVector isKindOfClass:[NSArray class]]){reject("","invalid_request");continue;}
    std::string idText=[rawId UTF8String];std::vector<float> x;
    for(id v in (NSArray*)rawVector){if(![v isKindOfClass:[NSNumber class]]){x.clear();break;}x.push_back([v floatValue]);}
-   submit(std::move(idText),std::move(x));
+   std::optional<long long> requestTopK;std::string topkParseError;
+   id rawTopK=nil;
+   for(NSString* key in @[@"topK",@"top_k",@"k",@"limit",@"count"]){id candidate=[obj objectForKey:key];if(candidate!=nil){rawTopK=candidate;break;}}
+   if(rawTopK!=nil){
+    if(![rawTopK isKindOfClass:[NSNumber class]]){topkParseError="invalid_topk";}
+    else{
+     NSNumber* topkNumber=(NSNumber*)rawTopK;const char* typeEncoding=[topkNumber objCType];
+     // JSON booleans arrive as __NSCFBoolean; reject them as counts regardless
+     // of the platform's BOOL encoding ("c" vs "B").
+     NSString* topkClassName=NSStringFromClass([topkNumber class]);
+     bool isBoolean=(std::strcmp(typeEncoding,"c")==0||std::strcmp(typeEncoding,"B")==0||
+                     [topkClassName isEqualToString:@"__NSCFBoolean"]);
+     if(isBoolean){topkParseError="invalid_topk";}
+     else{long long parsedK=0;if(!adc008::topk::normalizeCountDouble([topkNumber doubleValue],parsedK))topkParseError="invalid_topk";else requestTopK=parsedK;}
+    }
+    if(!topkParseError.empty()){if(validId(idText))reject(idText,topkParseError);else reject("","invalid_id");continue;}
+   }
+   submit(std::move(idText),std::move(x),requestTopK);
   }}
  }
  {std::lock_guard<std::mutex> lock(queueMutex);done=true;}cv.notify_one();worker.join();auto measurementEnd=Clock::now();
  rusage usage;getrusage(RUSAGE_SELF,&usage);
  double durationMs=millis(measurementEnd-measurementStart);unsigned char inputDigestBytes[CC_SHA256_DIGEST_LENGTH];CC_SHA256_Final(inputDigestBytes,&inputHash);
- std::ostringstream report;report<<std::setprecision(10)<<"{\"type\":\"report\",\"mode\":\""<<mode<<"\",\"trace\":\""<<(mode=="replay"?trace:"stdin")<<"\",\"device\":\""<<[ctx.device.name UTF8String]<<"\",\"seed\":20261209,\"traceVersion\":1,\"modelSha256\":\""<<modelDigest<<"\",\"inputSha256\":\""<<hexDigest(inputDigestBytes)<<"\",\"maxBatch\":"<<maxBatch<<",\"queueLimit\":"<<maxQueued<<",\"accepted\":"<<accepted<<",\"rejected\":"<<rejected<<",\"completed\":"<<completed<<",\"failed\":"<<failed<<",\"batches\":"<<batches<<",\"maxQueued\":"<<queuePeak<<",\"durationMs\":"<<durationMs<<",\"throughputPerSecond\":"<<(durationMs>0?completed*1000./durationMs:0)<<",\"p50LatencyMs\":"<<percentile(latency,.5)<<",\"p95LatencyMs\":"<<percentile(latency,.95)<<",\"p99LatencyMs\":"<<percentile(latency,.99)<<",\"p95QueueWaitMs\":"<<percentile(waits,.95)<<",\"p50GpuMs\":"<<percentile(gpuSamples,.5)<<",\"verified\":"<<(verify?"true":"false")<<",\"maxScaledError\":";
+ std::ostringstream report;report<<std::setprecision(10)<<"{\"type\":\"report\",\"mode\":\""<<mode<<"\",\"trace\":\""<<(mode=="replay"?trace:"stdin")<<"\",\"device\":\""<<[ctx.device.name UTF8String]<<"\",\"seed\":20261209,\"traceVersion\":1,\"modelSha256\":\""<<modelDigest<<"\",\"inputSha256\":\""<<hexDigest(inputDigestBytes)<<"\",\"maxBatch\":"<<maxBatch<<",\"queueLimit\":"<<maxQueued<<",\"candidateCount\":"<<adc008::topk::kCategoryCount<<",\"topkRequests\":"<<topkRequests<<",\"topkReturnedCandidates\":"<<topkReturnedCandidates<<",\"accepted\":"<<accepted<<",\"rejected\":"<<rejected<<",\"completed\":"<<completed<<",\"failed\":"<<failed<<",\"batches\":"<<batches<<",\"maxQueued\":"<<queuePeak<<",\"durationMs\":"<<durationMs<<",\"throughputPerSecond\":"<<(durationMs>0?completed*1000./durationMs:0)<<",\"p50LatencyMs\":"<<percentile(latency,.5)<<",\"p95LatencyMs\":"<<percentile(latency,.95)<<",\"p99LatencyMs\":"<<percentile(latency,.99)<<",\"p95QueueWaitMs\":"<<percentile(waits,.95)<<",\"p50GpuMs\":"<<percentile(gpuSamples,.5)<<",\"verified\":"<<(verify?"true":"false")<<",\"maxScaledError\":";
  if(verify)report<<maxError;else report<<"null";
  report<<",\"ownedMetalPeakBytes\":"<<ownedMetal<<",\"sampledDevicePeakBytes\":"<<std::max(sampledDevicePeak,(size_t)ctx.device.currentAllocatedSize)<<",\"processPeakRssBytes\":"<<usage.ru_maxrss;
  auto appendDoubles=[&](const char* name,const std::vector<double>& values){report<<",\""<<name<<"\":[";for(size_t i=0;i<values.size();++i){if(i)report<<',';report<<values[i];}report<<']';};

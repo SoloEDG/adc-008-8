@@ -10,6 +10,8 @@
     "test": "tsx --test src/domain.test.ts",
     "build:native": "sh scripts/build-native.sh",
     "test:native": "npm run build:native && python3 scripts/test-native.py",
+    "test:service": "python3 scripts/test-service.py",
+    "test:topk": "npm run build:native && python3 scripts/test-topk.py",
     "bench:native": "npm run build:native && python3 scripts/benchmark.py",
     "test:all": "sh scripts/test-all.sh"
   },

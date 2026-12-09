@@ -3,9 +3,12 @@ dist/
 /native/bench
 /native/service
 /native/test-cpu
+/native/test-topk
 
 # PINRU annotation baseline
 node_modules/
+__pycache__/
+*.pyc
 .DS_Store
 .env
 .env.*
